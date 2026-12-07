@@ -6,8 +6,6 @@
 name: proof-windows-214294
 
 on:
-  push:
-    branches: [proof/windows-214294]
   workflow_dispatch:
 
 permissions:
@@ -65,8 +63,10 @@ jobs:
           )
           foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
           Set-Content -LiteralPath (Join-Path $root "openclaw.json") -Value "{}" -Encoding utf8
-          $emptyRc = Join-Path $root "empty.npmrc"
-          Set-Content -LiteralPath $emptyRc -Value "" -Encoding utf8
+          $userRc = Join-Path $root "user.npmrc"
+          $globalRc = Join-Path $root "global.npmrc"
+          Set-Content -LiteralPath $userRc -Value "" -Encoding utf8
+          Set-Content -LiteralPath $globalRc -Value "" -Encoding utf8
           $pairs = [ordered]@{
             OC_PROOF_ROOT             = $root
             OPENCLAW_STATE_DIR        = (Join-Path $root "state")
@@ -79,8 +79,8 @@ jobs:
             TMPDIR                    = (Join-Path $root "tmp")
             npm_config_prefix         = (Join-Path $root "npm-global")
             npm_config_cache          = (Join-Path $root "npm-cache")
-            NPM_CONFIG_USERCONFIG     = $emptyRc
-            NPM_CONFIG_GLOBALCONFIG   = $emptyRc
+            NPM_CONFIG_USERCONFIG     = $userRc
+            NPM_CONFIG_GLOBALCONFIG   = $globalRc
           }
           foreach ($k in $pairs.Keys) {
             "$k=$($pairs[$k])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -262,7 +262,8 @@ jobs:
             New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
           Set-Content -LiteralPath "$root\openclaw.json" -Value "{}" -Encoding utf8
-          Set-Content -LiteralPath "$root\empty.npmrc" -Value "" -Encoding utf8
+          Set-Content -LiteralPath "$root\user.npmrc" -Value "" -Encoding utf8
+          Set-Content -LiteralPath "$root\global.npmrc" -Value "" -Encoding utf8
           $pairs = [ordered]@{
             OC_PROOF_ROOT           = $root
             OPENCLAW_STATE_DIR      = "$root\state"
@@ -275,8 +276,8 @@ jobs:
             TMPDIR                  = "$root\tmp"
             npm_config_prefix       = "$root\npm-global"
             npm_config_cache        = "$root\npm-cache"
-            NPM_CONFIG_USERCONFIG   = "$root\empty.npmrc"
-            NPM_CONFIG_GLOBALCONFIG = "$root\empty.npmrc"
+            NPM_CONFIG_USERCONFIG   = "$root\user.npmrc"
+            NPM_CONFIG_GLOBALCONFIG = "$root\global.npmrc"
           }
           foreach ($k in $pairs.Keys) { "$k=$($pairs[$k])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
           "$root\npm-global" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8

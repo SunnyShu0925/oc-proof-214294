@@ -261,6 +261,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
+          $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
           $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
           if (-not (Test-Path -LiteralPath $evidence)) { New-Item -ItemType Directory -Force -Path $evidence | Out-Null }
           (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $evidence "version.txt") -Encoding utf8
@@ -333,16 +334,17 @@ jobs:
           npm --version
           git --version
           $root = Join-Path $env:RUNNER_TEMP "oc-proof-ctl"
-          foreach ($d in @($root, "$root\state", "$root\appdata", "$root\localappdata", "$root\tmp", "$root\npm-global", "$root\npm-cache", "$root\evidence", "$root\git")) {
+          $stateDir = Join-Path $env:USERPROFILE ".openclaw-proof214294c"
+          foreach ($d in @($root, $stateDir, "$root\appdata", "$root\localappdata", "$root\tmp", "$root\npm-global", "$root\npm-cache", "$root\evidence", "$root\git")) {
             New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
-          Set-Content -LiteralPath "$root\openclaw.json" -Value "{}" -Encoding utf8
+          Set-Content -LiteralPath (Join-Path $stateDir "openclaw.json") -Value "{}" -Encoding utf8
           Set-Content -LiteralPath "$root\user.npmrc" -Value "" -Encoding utf8
           Set-Content -LiteralPath "$root\global.npmrc" -Value "" -Encoding utf8
           $pairs = [ordered]@{
             OC_PROOF_ROOT           = $root
-            OPENCLAW_STATE_DIR      = "$root\state"
-            OPENCLAW_CONFIG_PATH    = "$root\openclaw.json"
+            OPENCLAW_STATE_DIR      = $stateDir
+            OPENCLAW_CONFIG_PATH    = (Join-Path $stateDir "openclaw.json")
             OPENCLAW_PROFILE        = "proof214294c"
             APPDATA                 = "$root\appdata"
             LOCALAPPDATA            = "$root\localappdata"
@@ -394,12 +396,35 @@ jobs:
             throw "baseline foreground gateway did not initialize the state database"
           }
           taskkill /PID $p.Id /T /F
+          $global:LASTEXITCODE = 0
           Start-Sleep -Seconds 3
-          Write-Host "Baseline state database initialized; no Scheduled Task was ever registered."
+          node -e "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1]);db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();" $db
+          if ($LASTEXITCODE -ne 0) { throw "baseline wal checkpoint failed" }
+          Copy-Item -LiteralPath $db -Destination (Join-Path $env:OC_PROOF_ROOT "baseline-schema40.sqlite") -Force
+          Write-Host "Baseline state database initialized (schema-40 backup saved); no Scheduled Task was ever registered."
+          exit 0
 
-      - name: Inflate state database
+      - name: Install main CLI via git (schema-42)
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:OC_PROOF_ROOT "openclaw-main\scripts\install.ps1") `
+            -InstallMethod git -GitDir $env:MAIN_GIT_DIR -NoOnboard -NoGitUpdate
+          if ($LASTEXITCODE -ne 0) { throw "main CLI git install failed" }
+          $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+          "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "evidence\latest-version.txt") -Encoding utf8
+          exit 0
+
+      - name: Restore schema-40 database and inflate (recreate migration window)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          Copy-Item -LiteralPath (Join-Path $env:OC_PROOF_ROOT "baseline-schema40.sqlite") -Destination $db -Force
+          foreach ($suffix in @("-wal", "-shm")) {
+            $side = "$db$suffix"
+            if (Test-Path -LiteralPath $side) { Remove-Item -LiteralPath $side -Force }
+          }
           @'
           const { DatabaseSync } = require("node:sqlite");
           const fs = require("node:fs");
@@ -414,18 +439,9 @@ jobs:
           db.close();
           console.log(JSON.stringify({ chunks, dbBytes: fs.statSync(dbPath).size }));
           '@ | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") -Encoding utf8
-          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
           node (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") $db $env:FILLER_CHUNKS
           if ($LASTEXITCODE -ne 0) { throw "inflate failed" }
-
-      - name: Install main CLI via git (schema-42)
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:OC_PROOF_ROOT "openclaw-main\scripts\install.ps1") `
-            -InstallMethod git -GitDir $env:MAIN_GIT_DIR -NoOnboard -NoGitUpdate
-          if ($LASTEXITCODE -ne 0) { throw "main CLI git install failed" }
-          (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "evidence\latest-version.txt") -Encoding utf8
+          exit 0
 
       - name: Control A - unrelated foreground holder must still be refused fast
         run: |

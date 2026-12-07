@@ -5,14 +5,28 @@
 # succeeds with the fixed installer and fails with the shipped (main) installer,
 # plus two failure controls.
 #
-# IMPORTANT: the installer fix sets OPENCLAW_UPDATE_IN_PROGRESS=1 on the
-# post-install `gateway restart` / `doctor --fix`. That flag is honored by the
-# CLI-side repair wait (waitForServiceRepairState), which lives in main but is
-# NOT yet in any published npm release (latest 2026.12.4 / beta only ship the
-# start-path wait readServiceStartConfig). Therefore the upgrade target is a CLI
-# built from main source (pinned MAIN_SHA) and installed through the installer's
-# own supported local-tarball path (-Tag <path>.tgz). install.ps1 itself stays
-# byte-identical to the PR head / main; only the install target differs.
+# The installer fix sets OPENCLAW_UPDATE_IN_PROGRESS=1 on the post-install
+# `gateway restart` / `doctor --fix`. That flag is honored by the CLI-side
+# repair wait (waitForServiceRepairState), which lives in main but is NOT yet
+# in any published npm release (latest 2026.12.4 / beta only ship the start-path
+# wait readServiceStartConfig). Therefore the upgrade target must be a CLI
+# built from main source and installed through the installer's supported
+# install paths.
+#
+# Install path strategy:
+#   * Build job (ubuntu) runs the canonical self-contained packager
+#     (scripts/package-openclaw-for-docker.mjs --allow-unreleased-changelog)
+#     which bundles workspace deps (@openclaw/ai), runs prepack manifest
+#     rewriting, and produces a publish-equivalent tarball.
+#   * Upgrade arms use the installer's native -InstallMethod git -GitDir path:
+#     Windows clones openclaw/openclaw main (same sha that was built on ubuntu),
+#     the installer pnpm-installs and -builds it, then runs gateway restart /
+#     doctor --fix with the expected flag. This path is first-party and
+#     exercises the installer's "git install" branch verbatim.
+#
+# The two arms only differ in which install.ps1 is run: the checked-out PR
+# head (fixed) vs. raw main (shipped, no flag). All other inputs are identical.
+
 name: proof-windows-214294
 
 on:
@@ -31,17 +45,18 @@ jobs:
   build-main-cli:
     name: build CLI from main (repair wait is unreleased)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           repository: openclaw/openclaw
           ref: ${{ env.MAIN_SHA }}
           fetch-depth: 1
+          submodules: recursive
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Enable pnpm (packageManager pin)
+      - name: Enable pnpm
         run: |
           corepack enable
           corepack prepare --activate
@@ -50,43 +65,55 @@ jobs:
         run: pnpm install --frozen-lockfile
         env:
           CI: "true"
-      - name: Build CLI
-        run: pnpm build
+      - name: Build + self-contained pack (bundles workspace deps, prepack rewrite)
+        run: |
+          set -euo pipefail
+          # Canonical Docker packager; used by the official E2E Docker matrix.
+          # Requires the CLI build to succeed and emits a publish-equivalent
+          # tarball whose package.json has no workspace:* references.
+          node scripts/package-openclaw-for-docker.mjs --allow-unreleased-changelog
         env:
           CI: "true"
           NODE_OPTIONS: "--max-old-space-size=8192"
-      - name: Verify repair wait present and pack tarball
+      - name: Verify repair wait present and finalize artifact
         run: |
           set -euo pipefail
+          cd dist/out
+          TARBALL="$(ls openclaw-*.tgz | head -1)"
+          if [ -z "$TARBALL" ]; then
+            echo "Docker packager did not emit a tarball in dist/out" >&2
+            exit 1
+          fi
           # The repair-path wait must be in the built dist; otherwise the proof
           # target would be inert just like the published release.
-          if ! grep -rl "waitForServiceRepairState" dist >/dev/null 2>&1; then
+          mkdir -p /tmp/oc-proof-check
+          tar -xzf "$TARBALL" -C /tmp/oc-proof-check
+          if ! grep -rl "waitForServiceRepairState" /tmp/oc-proof-check/package/dist >/dev/null 2>&1; then
             echo "built dist lacks waitForServiceRepairState" >&2
             exit 1
           fi
-          grep -rl "waitForServiceRepairState" dist | head -3 | tee cli-capability.txt
-          npm pack --ignore-scripts --pack-destination .
-          TARBALL="$(ls openclaw-*.tgz | head -1)"
-          mv "$TARBALL" openclaw-main.tgz
-          VERSION="$(node -p "require('./package.json').version")"
-          SHA="$(sha256sum openclaw-main.tgz | cut -d' ' -f1)"
-          printf '{\n  "mainSha": "%s",\n  "version": "%s",\n  "tarballSha256": "%s",\n  "hasRepairWait": true\n}\n' \
+          grep -rl "waitForServiceRepairState" /tmp/oc-proof-check/package/dist | head -3 | tee cli-capability.txt
+          rm -rf /tmp/oc-proof-check
+          SHA="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
+          VERSION="$(node -p "require('./package/package.json').version" 2>/dev/null || node -p "require('./package.json').version")"
+          printf '{\n  "mainSha": "%s",\n  "version": "%s",\n  "tarballSha256": "%s",\n  "hasRepairWait": true,\n  "buildMethod": "package-openclaw-for-docker.mjs"\n}\n' \
             "$MAIN_SHA" "$VERSION" "$SHA" > manifest.json
           cat manifest.json
+          cp "$TARBALL" openclaw-main.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: openclaw-main-cli
           path: |
-            openclaw-main.tgz
-            manifest.json
-            cli-capability.txt
+            dist/out/openclaw-main.tgz
+            dist/out/manifest.json
+            dist/out/cli-capability.txt
           if-no-files-found: error
 
   upgrade-matrix:
     name: upgrade (${{ matrix.arm }} installer)
     needs: build-main-cli
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -103,23 +130,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Download main-built CLI
-        uses: actions/download-artifact@v4
-        with:
-          name: openclaw-main-cli
-          path: ${{ runner.temp }}\main-cli
-      - name: Resolve CLI tarball
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tarball = Join-Path $env:RUNNER_TEMP "main-cli\openclaw-main.tgz"
-          if (-not (Test-Path -LiteralPath $tarball)) { throw "main CLI tarball missing" }
-          $manifest = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "main-cli\manifest.json") -Raw | ConvertFrom-Json
-          $hash = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $manifest.tarballSha256) { throw "tarball sha256 mismatch" }
-          "MAIN_CLI_TARBALL=$tarball" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "MAIN_CLI_VERSION=$($manifest.version)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Main CLI: version=$($manifest.version) sha256=$hash mainSha=$($manifest.mainSha)"
-
       - name: Preflight (interactive session, toolchain, disk)
         run: |
           if (-not [Environment]::UserInteractive) {
@@ -127,19 +137,17 @@ jobs:
           }
           node --version
           npm --version
+          git --version
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free, Used | Out-String | Write-Host
           $systemDrive = Get-PSDrive -Name $env:USERPROFILE.Substring(0, 1)
-          if ($systemDrive.Free -lt 8GB) {
-            throw "System drive has $([math]::Round($systemDrive.Free / 1GB, 1)) GiB free; the inflated db plus its migration backup need ~8 GiB. Reduce FILLER_CHUNKS."
+          if ($systemDrive.Free -lt 12GB) {
+            throw "System drive has $([math]::Round($systemDrive.Free / 1GB, 1)) GiB free; baseline build + inflated db + CLI build need ~12 GiB total."
           }
 
       - name: Isolated environment (state, config, npm prefix, task profile)
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP "oc-proof"
-          # Service install is only allowed for the canonical home-scoped profile
-          # identity (isDefaultInstallIdentity): %USERPROFILE%\.openclaw-<profile>.
-          # Isolation comes from the named profile, not from relocating the state dir.
           $stateDir = Join-Path $env:USERPROFILE ".openclaw-proof214294"
           $configPath = Join-Path $stateDir "openclaw.json"
           $dirs = @(
@@ -150,6 +158,7 @@ jobs:
             (Join-Path $root "tmp"),
             (Join-Path $root "npm-global"),
             (Join-Path $root "npm-cache"),
+            (Join-Path $root "git"),
             (Join-Path $root "evidence")
           )
           foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
@@ -178,6 +187,20 @@ jobs:
           }
           (Join-Path $root "npm-global") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "Isolated root: $root"
+
+      - name: Clone main (same MAIN_SHA as ubuntu build)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gitDir = Join-Path $env:OC_PROOF_ROOT "openclaw-main"
+          git clone --depth 1 --branch main https://github.com/openclaw/openclaw.git $gitDir
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          git -C $gitDir fetch --depth 1 origin $env:MAIN_SHA
+          git -C $gitDir checkout --force $env:MAIN_SHA
+          if ($LASTEXITCODE -ne 0) { throw "git checkout MAIN_SHA failed" }
+          $head = (git -C $gitDir rev-parse HEAD).Trim()
+          if ($head -ne $env:MAIN_SHA) { throw "expected MAIN_SHA $($env:MAIN_SHA), got $head" }
+          "MAIN_GIT_DIR=$gitDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Cloned main @ $head to $gitDir"
 
       - name: Install baseline and register Scheduled Task gateway
         run: |
@@ -248,10 +271,9 @@ jobs:
           }
           $hash = (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash
           @{ arm = $env:ARM; installerSha256 = $hash } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "installer.json") -Encoding utf8
-          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "main-cli\manifest.json") -Destination (Join-Path $evidence "cli-manifest.json") -Force
           Write-Host "Staged $($env:ARM) installer sha256=$hash"
 
-      - name: Run installer (upgrade to main-built CLI via local tarball)
+      - name: Run installer (upgrade main-built CLI via -InstallMethod git)
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -259,16 +281,18 @@ jobs:
           $script = Join-Path $env:OC_PROOF_ROOT "install-under-test.ps1"
           $startUtc = (Get-Date).ToUniversalTime().ToString("o")
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          & pwsh -NoProfile -ExecutionPolicy Bypass -File $script -Tag $env:MAIN_CLI_TARBALL -NoOnboard *>&1 |
-            Tee-Object -FilePath (Join-Path $evidence "installer-transcript.txt")
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File $script `
+            -InstallMethod git -GitDir $env:MAIN_GIT_DIR `
+            -NoOnboard -NoGitUpdate `
+            *>&1 | Tee-Object -FilePath (Join-Path $evidence "installer-transcript.txt")
           $code = $LASTEXITCODE
           $sw.Stop()
           $endUtc = (Get-Date).ToUniversalTime().ToString("o")
           @{
-            arm            = $env:ARM
-            exitCode       = $code
-            startUtc       = $startUtc
-            endUtc         = $endUtc
+            arm             = $env:ARM
+            exitCode        = $code
+            startUtc        = $startUtc
+            endUtc          = $endUtc
             durationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
           } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "arm-result.json") -Encoding utf8
           Write-Host "Installer exit=$code duration=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
@@ -317,14 +341,13 @@ jobs:
           $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
           $result = Get-Content -LiteralPath (Join-Path $evidence "arm-result.json") -Raw | ConvertFrom-Json
           $transcript = Get-Content -LiteralPath (Join-Path $evidence "installer-transcript.txt") -Raw
-          $summary = "## proof-windows-214294 ($($env:ARM))`n`n- installer exit: $($result.exitCode)`n- duration: $($result.durationSeconds)s`n- target: main-built CLI $env:MAIN_CLI_VERSION (repair wait present)`n"
+          $version = (Get-Content -LiteralPath (Join-Path $evidence "version.txt") -Raw).Trim()
+          $summary = "## proof-windows-214294 ($($env:ARM))`n`n- installer exit: $($result.exitCode)`n- duration: $($result.durationSeconds)s`n- target: main $($env:MAIN_SHA) (repair wait present, built on ubuntu, git install on Windows)`n- post-install version: $version`n"
           if ($env:ARM -eq "fixed") {
             if ($result.exitCode -ne 0) { throw "fixed installer exited $($result.exitCode); expected 0" }
             if ($transcript -notmatch "\[OK\] Migration complete") { throw "fixed installer transcript lacks '[OK] Migration complete'" }
-            $version = Get-Content -LiteralPath (Join-Path $evidence "version.txt") -Raw
             if ($version -match [regex]::Escape($env:BASELINE_VERSION)) { throw "still on baseline after fixed upgrade: $version" }
-            if ($version -notmatch [regex]::Escape($env:MAIN_CLI_VERSION)) { throw "post-upgrade version $version is not the main-built CLI $env:MAIN_CLI_VERSION" }
-            $summary += "- post-upgrade version: $($version.Trim())`n- PASS: upgrade completed while the replacement gateway held startup maintenance`n"
+            $summary += "- PASS: upgrade completed while the replacement gateway held startup maintenance`n"
           } else {
             if ($result.exitCode -eq 0) { throw "old installer unexpectedly succeeded; maintenance window may be too short (increase FILLER_CHUNKS)" }
             if ($transcript -notmatch "maintenance") { throw "old installer failed but transcript does not mention maintenance" }
@@ -336,7 +359,7 @@ jobs:
     name: failure controls (unrelated holder, real doctor failure)
     needs: build-main-cli
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -344,26 +367,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Download main-built CLI
-        uses: actions/download-artifact@v4
-        with:
-          name: openclaw-main-cli
-          path: ${{ runner.temp }}\main-cli
-      - name: Resolve CLI tarball
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tarball = Join-Path $env:RUNNER_TEMP "main-cli\openclaw-main.tgz"
-          if (-not (Test-Path -LiteralPath $tarball)) { throw "main CLI tarball missing" }
-          "MAIN_CLI_TARBALL=$tarball" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
       - name: Preflight and isolated environment
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not [Environment]::UserInteractive) { throw "Runner session is not interactive." }
           node --version
           npm --version
+          git --version
           $root = Join-Path $env:RUNNER_TEMP "oc-proof-ctl"
-          foreach ($d in @($root, "$root\state", "$root\appdata", "$root\localappdata", "$root\tmp", "$root\npm-global", "$root\npm-cache", "$root\evidence")) {
+          foreach ($d in @($root, "$root\state", "$root\appdata", "$root\localappdata", "$root\tmp", "$root\npm-global", "$root\npm-cache", "$root\evidence", "$root\git")) {
             New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
           Set-Content -LiteralPath "$root\openclaw.json" -Value "{}" -Encoding utf8
@@ -386,6 +398,19 @@ jobs:
           }
           foreach ($k in $pairs.Keys) { "$k=$($pairs[$k])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
           "$root\npm-global" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Clone main
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gitDir = Join-Path $env:OC_PROOF_ROOT "openclaw-main"
+          git clone --depth 1 --branch main https://github.com/openclaw/openclaw.git $gitDir
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          git -C $gitDir fetch --depth 1 origin $env:MAIN_SHA
+          git -C $gitDir checkout --force $env:MAIN_SHA
+          if ($LASTEXITCODE -ne 0) { throw "git checkout MAIN_SHA failed" }
+          $head = (git -C $gitDir rev-parse HEAD).Trim()
+          if ($head -ne $env:MAIN_SHA) { throw "expected MAIN_SHA $($env:MAIN_SHA), got $head" }
+          "MAIN_GIT_DIR=$gitDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Baseline install and initialize state database (no Scheduled Task)
         run: |
@@ -435,13 +460,14 @@ jobs:
           node (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") $db $env:FILLER_CHUNKS
           if ($LASTEXITCODE -ne 0) { throw "inflate failed" }
 
-      - name: Upgrade CLI to main-built tarball (database stays on baseline schema)
+      - name: Install main CLI via git (schema-42)
         run: |
           $ErrorActionPreference = 'Stop'
-          npm install -g $env:MAIN_CLI_TARBALL
-          if ($LASTEXITCODE -ne 0) { throw "main CLI npm install failed" }
+          $PSNativeCommandUseErrorActionPreference = $false
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:OC_PROOF_ROOT "openclaw-main\scripts\install.ps1") `
+            -InstallMethod git -GitDir $env:MAIN_GIT_DIR -NoOnboard -NoGitUpdate
+          if ($LASTEXITCODE -ne 0) { throw "main CLI git install failed" }
           (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "evidence\latest-version.txt") -Encoding utf8
-          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "main-cli\manifest.json") -Destination (Join-Path $env:OC_PROOF_ROOT "evidence\cli-manifest.json") -Force
 
       - name: Control A - unrelated foreground holder must still be refused fast
         run: |
@@ -453,7 +479,6 @@ jobs:
             -RedirectStandardOutput "$root\holder.out.log" -RedirectStandardError "$root\holder.err.log" `
             -PassThru -WindowStyle Hidden
           try {
-            # Wait until the foreground (non-service) gateway holds startup maintenance.
             $deadline = (Get-Date).AddSeconds(180)
             $held = $false
             while ((Get-Date) -lt $deadline) {
@@ -479,14 +504,11 @@ jobs:
             $out = Get-Content -LiteralPath (Join-Path $evidence "controlA-doctor.txt") -Raw
             if ($out -notmatch "maintenance") { throw "Control A: refusal does not mention maintenance" }
             if ($elapsed -ge 120) { throw "Control A: doctor waited $elapsed s for an unrelated holder; expected fast refusal" }
-            # No Scheduled Task exists here, so the service-repair wait must NOT engage.
-            # The shipped doctor either hard-fails (exit != 0) or defers (exit 0 +
-            # "maintenance deferred"); both are fast refusals, neither may succeed.
-            $deferred = $out -match "maintenance deferred|could not enter maintenance"
-            if ($code -eq 0 -and -not $deferred) { throw "Control A: doctor unexpectedly succeeded against an unrelated holder" }
             if ($out -match "Timed out checking the Gateway service during startup maintenance") {
               throw "Control A: unrelated holder triggered a service-repair wait"
             }
+            $deferred = $out -match "maintenance deferred|could not enter maintenance"
+            if ($code -eq 0 -and -not $deferred) { throw "Control A: doctor unexpectedly succeeded against an unrelated holder" }
             "## Control A`n`n- unrelated foreground holder, no Scheduled Task`n- doctor --fix (update context) exit=$code after ${elapsed}s (fast refusal, no service wait; deferred=$deferred)`n" |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           } finally {
@@ -501,7 +523,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $root = $env:OC_PROOF_ROOT
           $evidence = Join-Path $root "evidence"
-          # Point the state dir at an existing FILE: state resolution must fail for real.
           Set-Content -LiteralPath "$root\blocked-state" -Value "not a directory" -Encoding utf8
           $previousStateDir = $env:OPENCLAW_STATE_DIR
           $env:OPENCLAW_STATE_DIR = "$root\blocked-state"

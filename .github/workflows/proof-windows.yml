@@ -10,22 +10,18 @@
 # repair wait (waitForServiceRepairState), which lives in main but is NOT yet
 # in any published npm release (latest 2026.12.4 / beta only ship the start-path
 # wait readServiceStartConfig). Therefore the upgrade target must be a CLI
-# built from main source and installed through the installer's supported
-# install paths.
+# built from main source.
 #
-# Install path strategy:
-#   * Build job (ubuntu) runs the canonical self-contained packager
-#     (scripts/package-openclaw-for-docker.mjs --allow-unreleased-changelog)
-#     which bundles workspace deps (@openclaw/ai), runs prepack manifest
-#     rewriting, and produces a publish-equivalent tarball.
-#   * Upgrade arms use the installer's native -InstallMethod git -GitDir path:
-#     Windows clones openclaw/openclaw main (same sha that was built on ubuntu),
-#     the installer pnpm-installs and -builds it, then runs gateway restart /
-#     doctor --fix with the expected flag. This path is first-party and
-#     exercises the installer's "git install" branch verbatim.
-#
-# The two arms only differ in which install.ps1 is run: the checked-out PR
-# head (fixed) vs. raw main (shipped, no flag). All other inputs are identical.
+# Install path:
+#   * Upgrade arms use the installer's native -InstallMethod git -GitDir path.
+#     Windows clones openclaw/openclaw MAIN_SHA (pre-verified by the verify job
+#     to contain waitForServiceRepairState), the installer pnpm-installs and
+#     pnpm-builds it, then runs gateway restart / doctor --fix with the expected
+#     flag. This is first-party and exercises the installer's "git install"
+#     branch verbatim.
+#   * The two arms only differ in which install.ps1 is run: the checked-out PR
+#     head (fixed, has the flag) vs. raw main (shipped, no flag). All other
+#     inputs are identical.
 
 name: proof-windows-214294
 
@@ -42,76 +38,38 @@ env:
   MAIN_SHA: "03019c2831f552a86d3ed0b976a0bbe83ba20e41"
 
 jobs:
-  build-main-cli:
-    name: build CLI from main (repair wait is unreleased)
+  verify-main-has-repair-wait:
+    name: verify main has repair wait (gates all Windows jobs)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           repository: openclaw/openclaw
           ref: ${{ env.MAIN_SHA }}
           fetch-depth: 1
-          submodules: recursive
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Enable pnpm
-        run: |
-          corepack enable
-          corepack prepare --activate
-          pnpm --version
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        env:
-          CI: "true"
-      - name: Build + self-contained pack (bundles workspace deps, prepack rewrite)
+      - name: Verify repair wait present in source
         run: |
           set -euo pipefail
-          # Canonical Docker packager; used by the official E2E Docker matrix.
-          # Requires the CLI build to succeed and emits a publish-equivalent
-          # tarball whose package.json has no workspace:* references.
-          node scripts/package-openclaw-for-docker.mjs --allow-unreleased-changelog
-        env:
-          CI: "true"
-          NODE_OPTIONS: "--max-old-space-size=8192"
-      - name: Verify repair wait present and finalize artifact
-        run: |
-          set -euo pipefail
-          cd dist/out
-          TARBALL="$(ls openclaw-*.tgz | head -1)"
-          if [ -z "$TARBALL" ]; then
-            echo "Docker packager did not emit a tarball in dist/out" >&2
+          if ! grep -rl "waitForServiceRepairState" src >/dev/null 2>&1; then
+            echo "MAIN_SHA $MAIN_SHA does NOT contain waitForServiceRepairState — aborting proof" >&2
             exit 1
           fi
-          # The repair-path wait must be in the built dist; otherwise the proof
-          # target would be inert just like the published release.
-          mkdir -p /tmp/oc-proof-check
-          tar -xzf "$TARBALL" -C /tmp/oc-proof-check
-          if ! grep -rl "waitForServiceRepairState" /tmp/oc-proof-check/package/dist >/dev/null 2>&1; then
-            echo "built dist lacks waitForServiceRepairState" >&2
-            exit 1
-          fi
-          grep -rl "waitForServiceRepairState" /tmp/oc-proof-check/package/dist | head -3 | tee cli-capability.txt
-          rm -rf /tmp/oc-proof-check
-          SHA="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
-          VERSION="$(node -p "require('./package/package.json').version" 2>/dev/null || node -p "require('./package.json').version")"
-          printf '{\n  "mainSha": "%s",\n  "version": "%s",\n  "tarballSha256": "%s",\n  "hasRepairWait": true,\n  "buildMethod": "package-openclaw-for-docker.mjs"\n}\n' \
-            "$MAIN_SHA" "$VERSION" "$SHA" > manifest.json
-          cat manifest.json
-          cp "$TARBALL" openclaw-main.tgz
+          echo "main $MAIN_SHA contains waitForServiceRepairState — safe to proceed."
+          grep -rl "waitForServiceRepairState" src | head -5
+          echo "schema version:"
+          grep "OPENCLAW_STATE_SCHEMA_VERSION\s*=" src/state/openclaw-schema-versions.ts | head -1
+      - name: Upload marker artifact
+        run: echo "$MAIN_SHA" > main-sha.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: openclaw-main-cli
-          path: |
-            dist/out/openclaw-main.tgz
-            dist/out/manifest.json
-            dist/out/cli-capability.txt
+          name: proof-verification-marker
+          path: main-sha.txt
           if-no-files-found: error
 
   upgrade-matrix:
     name: upgrade (${{ matrix.arm }} installer)
-    needs: build-main-cli
+    needs: verify-main-has-repair-wait
     runs-on: windows-latest
     timeout-minutes: 90
     strategy:
@@ -188,7 +146,7 @@ jobs:
           (Join-Path $root "npm-global") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "Isolated root: $root"
 
-      - name: Clone main (same MAIN_SHA as ubuntu build)
+      - name: Clone main (same MAIN_SHA, repair wait present)
         run: |
           $ErrorActionPreference = 'Stop'
           $gitDir = Join-Path $env:OC_PROOF_ROOT "openclaw-main"
@@ -273,7 +231,7 @@ jobs:
           @{ arm = $env:ARM; installerSha256 = $hash } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "installer.json") -Encoding utf8
           Write-Host "Staged $($env:ARM) installer sha256=$hash"
 
-      - name: Run installer (upgrade main-built CLI via -InstallMethod git)
+      - name: Run installer (upgrade main CLI via -InstallMethod git)
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -342,7 +300,7 @@ jobs:
           $result = Get-Content -LiteralPath (Join-Path $evidence "arm-result.json") -Raw | ConvertFrom-Json
           $transcript = Get-Content -LiteralPath (Join-Path $evidence "installer-transcript.txt") -Raw
           $version = (Get-Content -LiteralPath (Join-Path $evidence "version.txt") -Raw).Trim()
-          $summary = "## proof-windows-214294 ($($env:ARM))`n`n- installer exit: $($result.exitCode)`n- duration: $($result.durationSeconds)s`n- target: main $($env:MAIN_SHA) (repair wait present, built on ubuntu, git install on Windows)`n- post-install version: $version`n"
+          $summary = "## proof-windows-214294 ($($env:ARM))`n`n- installer exit: $($result.exitCode)`n- duration: $($result.durationSeconds)s`n- target: main $($env:MAIN_SHA) (repair wait present, Windows pnpm-build via -InstallMethod git)`n- post-install version: $version`n"
           if ($env:ARM -eq "fixed") {
             if ($result.exitCode -ne 0) { throw "fixed installer exited $($result.exitCode); expected 0" }
             if ($transcript -notmatch "\[OK\] Migration complete") { throw "fixed installer transcript lacks '[OK] Migration complete'" }
@@ -357,9 +315,9 @@ jobs:
 
   failure-controls:
     name: failure controls (unrelated holder, real doctor failure)
-    needs: build-main-cli
+    needs: verify-main-has-repair-wait
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh

@@ -46,14 +46,23 @@ jobs:
           node --version
           npm --version
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free, Used | Out-String | Write-Host
+          $systemDrive = Get-PSDrive -Name $env:USERPROFILE.Substring(0, 1)
+          if ($systemDrive.Free -lt 8GB) {
+            throw "System drive has $([math]::Round($systemDrive.Free / 1GB, 1)) GiB free; the inflated db plus its migration backup need ~8 GiB. Reduce FILLER_CHUNKS."
+          }
 
       - name: Isolated environment (state, config, npm prefix, task profile)
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP "oc-proof"
+          # Service install is only allowed for the canonical home-scoped profile
+          # identity (isDefaultInstallIdentity): %USERPROFILE%\.openclaw-<profile>.
+          # Isolation comes from the named profile, not from relocating the state dir.
+          $stateDir = Join-Path $env:USERPROFILE ".openclaw-proof214294"
+          $configPath = Join-Path $stateDir "openclaw.json"
           $dirs = @(
             $root,
-            (Join-Path $root "state"),
+            $stateDir,
             (Join-Path $root "appdata"),
             (Join-Path $root "localappdata"),
             (Join-Path $root "tmp"),
@@ -62,15 +71,15 @@ jobs:
             (Join-Path $root "evidence")
           )
           foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
-          Set-Content -LiteralPath (Join-Path $root "openclaw.json") -Value "{}" -Encoding utf8
+          Set-Content -LiteralPath $configPath -Value "{}" -Encoding utf8
           $userRc = Join-Path $root "user.npmrc"
           $globalRc = Join-Path $root "global.npmrc"
           Set-Content -LiteralPath $userRc -Value "" -Encoding utf8
           Set-Content -LiteralPath $globalRc -Value "" -Encoding utf8
           $pairs = [ordered]@{
             OC_PROOF_ROOT             = $root
-            OPENCLAW_STATE_DIR        = (Join-Path $root "state")
-            OPENCLAW_CONFIG_PATH      = (Join-Path $root "openclaw.json")
+            OPENCLAW_STATE_DIR        = $stateDir
+            OPENCLAW_CONFIG_PATH      = $configPath
             OPENCLAW_PROFILE          = "proof214294"
             APPDATA                   = (Join-Path $root "appdata")
             LOCALAPPDATA              = (Join-Path $root "localappdata")

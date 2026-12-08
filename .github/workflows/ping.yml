@@ -1,6 +1,7 @@
 name: ping
 on:
-  workflow_dispatch: {}
+  push:
+    branches: [ping/docs-proof-test]
 jobs:
   t:
     runs-on: ubuntu-latest
